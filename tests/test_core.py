@@ -238,6 +238,52 @@ class TestCoreBehavior(unittest.TestCase):
             ).hexdigest()
             self.assertEqual(headers["x-openbot-signature"], expected_sig)
 
+    def test_telegram_menu_commands_and_callback_dispatch(self):
+        gen = BriefingGenerator(node_name="pve-home")
+        brief_dict = gen.build_briefing_data(
+            make_mock_api_data(lvm_used_pct=76.0),
+            {"temperatures": {"cpu_temp": 46.5, "nvme_temps": {}}, "disks_smart": [], "ups": {}},
+            {"recent_oom_events": []},
+            self.base_cfg,
+        )
+        mock_app = MagicMock()
+        mock_app.generate_briefing.return_value = {"brief_dict": brief_dict, "tg_html": gen.generate_telegram_html(brief_dict)}
+        tg_cfg = {"notifiers": {"telegram": {"enabled": True, "bot_token": "tok123", "chat_id": "12345"}}}
+        listener = TelegramBotListener(tg_cfg, mock_app)
+
+        # 1. setMyCommands registers the 4 shortcut commands on start
+        with patch("engine.telegram_listener.requests.post") as mock_post, \
+             patch.object(listener, "_flush_old_updates"), \
+             patch("engine.telegram_listener.threading.Thread"):
+            listener.start()
+            mock_post.assert_called_once()
+            url, kwargs = mock_post.call_args[0][0], mock_post.call_args[1]
+            self.assertTrue(url.endswith("/setMyCommands"))
+            cmds = [c["command"] for c in kwargs["json"]["commands"]]
+            self.assertEqual(cmds, ["status", "brief", "menu", "help"])
+
+        # 2. /menu & /start reply with 3-button inline_keyboard; /help mentions /menu
+        with patch("engine.telegram_listener.requests.post") as mock_post:
+            listener._handle_command("12345", "/menu")
+            payload = mock_post.call_args[1]["json"]
+            buttons = [row[0] for row in payload["reply_markup"]["inline_keyboard"]]
+            self.assertEqual([b["callback_data"] for b in buttons], ["cmd:/status", "cmd:/brief", "cmd:/help"])
+            self.assertIn("/menu", listener.get_help_text())
+
+        # 3. callback_query rejects unauthorized chat_id and dispatches authorized callback via _handle_command
+        with patch("engine.telegram_listener.requests.post") as mock_post:
+            listener._handle_callback_query({"id": "cb-unauth", "message": {"chat": {"id": 99999}}, "data": "cmd:/status"})
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertTrue(mock_post.call_args[0][0].endswith("/answerCallbackQuery"))
+            mock_app.generate_briefing.assert_not_called()
+
+            mock_post.reset_mock()
+            listener._handle_callback_query({"id": "cb-ok", "message": {"chat": {"id": 12345}}, "data": "cmd:/status"})
+            urls = [c[0][0] for c in mock_post.call_args_list]
+            self.assertTrue(urls[0].endswith("/answerCallbackQuery"))
+            self.assertTrue(urls[1].endswith("/sendMessage"))
+            self.assertIn("local-lvm", mock_post.call_args_list[1][1]["json"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
