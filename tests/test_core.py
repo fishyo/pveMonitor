@@ -1,0 +1,243 @@
+import hashlib
+import hmac
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from engine.alerter import AlertEngine
+from engine.briefing import BriefingGenerator
+from engine.telegram_listener import TelegramBotListener
+from notifiers.manager import NotificationManager
+from notifiers.webhook_notifier import WebhookNotifier
+
+GB = 1024 ** 3
+
+
+def make_mock_api_data(lvm_used_pct: float = 50.0, mem_used_pct: float = 40.0, stopped_ids=None) -> dict:
+    stopped_ids = set(stopped_ids or [])
+    lvm_total = 200 * GB
+    lvm_used = int(lvm_total * lvm_used_pct / 100.0)
+    mem_total = 32 * GB
+    mem_used = int(mem_total * mem_used_pct / 100.0)
+    storages = [
+        {"storage": "local", "type": "dir", "active": 1, "total": 100 * GB, "used": 20 * GB, "avail": 80 * GB},
+        {"storage": "local-lvm", "type": "lvmthin", "active": 1, "total": lvm_total, "used": lvm_used, "avail": lvm_total - lvm_used},
+    ]
+    return {
+        "node_status": {
+            "cpu": 0.18,
+            "uptime": 90061,
+            "memory": {"total": mem_total, "used": mem_used},
+            "swap": {"total": 8 * GB, "used": 1 * GB},
+            "cpuinfo": {"model": "Intel N100", "cores": 4, "cpus": 4},
+            "pveversion": "pve-manager/8.2.2",
+        },
+        "latest_rrd": {"netin": 2 * 1024**2, "netout": 1 * 1024**2, "diskread": 5 * 1024**2, "diskwrite": 3 * 1024**2},
+        "rrd_history": [
+            {"time": 1700000000, "cpu": 0.12, "memused": 10 * GB, "loadavg": 0.5, "netin": 1024**2, "netout": 512 * 1024},
+            {"time": 1700003600, "cpu": 0.35, "memused": 14 * GB, "loadavg": 1.2, "netin": 4 * 1024**2, "netout": 2 * 1024**2},
+        ],
+        "vms": [
+            {"vmid": 101, "name": "router", "status": "stopped" if 101 in stopped_ids else "running", "mem": 2 * GB, "maxmem": 4 * GB, "netin": 10 * GB, "netout": 5 * GB},
+            {"vmid": 104, "name": "nas", "status": "stopped" if 104 in stopped_ids else "running", "mem": 4 * GB, "maxmem": 8 * GB, "netin": 20 * GB, "netout": 12 * GB},
+            {"vmid": 199, "name": "lab-vm", "status": "stopped", "mem": 0, "maxmem": 2 * GB},
+            {"vmid": 900, "name": "ubuntu-tpl", "status": "stopped", "template": 1},
+        ],
+        "lxcs": [
+            {"vmid": 105, "name": "docker-ct", "type": "lxc", "status": "stopped" if 105 in stopped_ids else "running", "mem": 1 * GB, "maxmem": 4 * GB, "netin": 3 * GB, "netout": 2 * GB},
+        ],
+        "storages": storages,
+        "storage": storages,
+        "vm_rrds": {
+            101: {
+                "day": [{"time": 1700000000, "cpu": 0.1, "mem": 2 * GB, "netin": 1024**2, "netout": 512 * 1024},
+                        {"time": 1700003600, "cpu": 0.25, "mem": 2.5 * GB, "netin": 2 * 1024**2, "netout": 1024**2}],
+                "week": [{"netin": 1024**2, "netout": 512 * 1024}, {"netin": 1024**2, "netout": 512 * 1024}],
+                "month": [{"netin": 1024**2, "netout": 512 * 1024}, {"netin": 1024**2, "netout": 512 * 1024}],
+            }
+        },
+        "usb_devices": [{"name": "SanDisk SSD", "id": "0781:5591", "speed": "USB 3.0", "passthrough": "[104] nas"}],
+    }
+
+
+class TestCoreBehavior(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.history_file = os.path.join(self.tmpdir.name, "alert_history.json")
+        self.base_cfg = {
+            "pve": {"node_name": "pve-home"},
+            "alert_cooldown_minutes": 60,
+            "thresholds": {
+                "temperature": {"cpu_warning": 75, "nvme_warning": 60},
+                "memory": {"usage_percent_warning": 90, "swap_percent_warning": 50},
+                "storage": {"pools": ["local-lvm"], "warning_percent": 75, "critical_percent": 85},
+                "vms": {"alert_on_stopped": True, "key_vm_ids": [101, 104, 105]},
+            },
+            "traffic": {"show_daily": True, "show_weekly": True, "show_monthly": True, "show_total": True},
+        }
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_storage_two_level_thresholds_and_independent_cooldown(self):
+        engine = AlertEngine(self.base_cfg, history_file=self.history_file)
+        hw = {"temperatures": {"cpu_temp": 45.0, "nvme_temps": {"nvme0": 40.0}}}
+        health = {"recent_oom_events": []}
+
+        # 74%: below warning threshold -> no alert
+        alerts_74 = engine.check_alerts(make_mock_api_data(lvm_used_pct=74.0), hw, health)
+        self.assertEqual(alerts_74, [])
+
+        # 76%: triggers warning alert
+        alerts_76 = engine.check_alerts(make_mock_api_data(lvm_used_pct=76.0), hw, health)
+        self.assertEqual([a["key"] for a in alerts_76], ["storage_warn_local-lvm"])
+
+        # 76% again inside cooldown -> suppressed
+        self.assertEqual(engine.check_alerts(make_mock_api_data(lvm_used_pct=76.5), hw, health), [])
+
+        # 86%: bypasses 75% warning cooldown via independent critical key
+        alerts_86 = engine.check_alerts(make_mock_api_data(lvm_used_pct=86.0), hw, health)
+        self.assertEqual([a["key"] for a in alerts_86], ["storage_crit_local-lvm"])
+
+        # 86% again inside critical cooldown -> suppressed
+        self.assertEqual(engine.check_alerts(make_mock_api_data(lvm_used_pct=88.0), hw, health), [])
+
+    def test_key_vms_temp_and_memory_alerts(self):
+        engine = AlertEngine(self.base_cfg, history_file=self.history_file)
+        api_data = make_mock_api_data(lvm_used_pct=50.0, mem_used_pct=92.5, stopped_ids=[101, 104, 105])
+        hw = {"temperatures": {"cpu_temp": 78.5, "nvme_temps": {"nvme0": 63.0}}}
+        health = {"recent_oom_events": []}
+
+        keys = [a["key"] for a in engine.check_alerts(api_data, hw, health)]
+        self.assertIn("cpu_temp_high", keys)
+        self.assertIn("nvme_temp_high_nvme0", keys)
+        self.assertIn("memory_high", keys)
+        self.assertIn("vm_stopped_101", keys)
+        self.assertIn("vm_stopped_104", keys)
+        self.assertIn("vm_stopped_105", keys)
+        self.assertNotIn("vm_stopped_199", keys)
+        self.assertNotIn("vm_stopped_900", keys)
+
+    def test_nordic_html_and_telegram_status_generation(self):
+        gen = BriefingGenerator(node_name="pve-home")
+        api_data = make_mock_api_data(lvm_used_pct=76.0)
+        hw = {"temperatures": {"cpu_temp": 46.5, "nvme_temps": {"nvme0": 41.0}}, "disks_smart": [], "ups": {}}
+        health = {"recent_oom_events": []}
+
+        brief_dict = gen.build_briefing_data(api_data, hw, health, self.base_cfg)
+        html_out = gen.generate_html(brief_dict, theme="nordic")
+        md_out = gen.generate_markdown(brief_dict)
+        tg_out = gen.generate_telegram_html(brief_dict)
+
+        self.assertIn("NORDIC EDITORIAL", html_out)
+        self.assertIn("local-lvm", html_out)
+        self.assertIn("76.0%", html_out)
+        self.assertIn("今日24h", md_out)
+        self.assertIn("本周7d", md_out)
+        self.assertIn("本月30d", md_out)
+        self.assertIn("开机累计", md_out)
+        self.assertIn("local-lvm", tg_out)
+
+        status_text = TelegramBotListener.format_status_text(brief_dict)
+        self.assertIn("PVE 实时状态", status_text)
+        self.assertIn("local-lvm", status_text)
+        self.assertIn("76.0%", status_text)
+
+        # Verify TG /status command auth & dispatch
+        mock_app = MagicMock()
+        mock_app.generate_briefing.return_value = {"brief_dict": brief_dict, "tg_html": tg_out}
+        tg_cfg = {"notifiers": {"telegram": {"enabled": True, "bot_token": "tok", "chat_id": "12345"}}}
+        listener = TelegramBotListener(tg_cfg, mock_app)
+        with patch.object(listener, "_send_reply") as mock_reply:
+            listener._handle_command("99999", "/status")
+            self.assertIn("未授权", mock_reply.call_args[0][1])
+            listener._handle_command("12345", "/status")
+            self.assertIn("local-lvm", mock_reply.call_args[0][1])
+
+    def test_webhook_alert_only_and_custom_headers(self):
+        cfg = {
+            "notifiers": {
+                "webhook": {
+                    "enabled": True,
+                    "briefing_enabled": False,
+                    "alert_enabled": True,
+                    "type": "generic",
+                    "url": "https://example.invalid/webhook",
+                    "headers": {"Authorization": "Bearer secret-tok", "X-Webhook-Secret": "s3cr3t"},
+                }
+            }
+        }
+        mgr = NotificationManager(cfg)
+        self.assertEqual(len(mgr.notifiers), 1)
+        self.assertIsInstance(mgr.notifiers[0], WebhookNotifier)
+
+        with patch("notifiers.webhook_notifier.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(raise_for_status=MagicMock())
+
+            # Briefing must NOT trigger webhook
+            mgr.broadcast_briefing("daily title", "daily body", "<html></html>")
+            mock_post.assert_not_called()
+
+            # Alert MUST trigger webhook with custom headers
+            mgr.broadcast_alert("storage crit", "local-lvm >= 85%", "<html></html>")
+            mock_post.assert_called_once()
+            _, kwargs = mock_post.call_args
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer secret-tok")
+            self.assertEqual(kwargs["headers"]["X-Webhook-Secret"], "s3cr3t")
+            self.assertIn("storage crit", kwargs["json"]["title"])
+            self.assertEqual(kwargs["json"]["content"], "local-lvm >= 85%")
+
+    def test_openbot_webhook_signature_and_payload(self):
+        secret = "openbot-signing-secret"
+        cfg = {
+            "notifiers": {
+                "webhook": {
+                    "enabled": True,
+                    "briefing_enabled": False,
+                    "alert_enabled": True,
+                    "type": "openbot",
+                    "url": "https://example.invalid/openbot/hook",
+                    "secret": secret,
+                }
+            }
+        }
+        mgr = NotificationManager(cfg)
+        with patch("notifiers.webhook_notifier.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(raise_for_status=MagicMock())
+            mgr.broadcast_briefing("daily", "body", "<html></html>")
+            mock_post.assert_not_called()
+
+            mgr.broadcast_alert("存储池 [local-lvm] 水位紧急告警", "local-lvm 86%", "<html></html>", event_type="storage_crit_local-lvm")
+            mock_post.assert_called_once()
+            _, kwargs = mock_post.call_args
+            body_bytes = kwargs["data"]
+            headers = kwargs["headers"]
+
+            self.assertIsInstance(body_bytes, bytes)
+            parsed = json.loads(body_bytes.decode("utf-8"))
+            self.assertEqual(parsed["type"], "storage_crit_local-lvm")
+            self.assertTrue(parsed["occurredAt"].endswith("Z"))
+            self.assertIn("local-lvm", parsed["data"]["title"])
+            self.assertEqual(parsed["data"]["content"], "local-lvm 86%")
+
+            ts = headers["x-openbot-timestamp"]
+            delivery_id = headers["x-openbot-delivery-id"]
+            self.assertTrue(ts.isdigit())
+            self.assertEqual(len(delivery_id), 32)
+            expected_sig = "sha256=" + hmac.new(
+                secret.encode("utf-8"),
+                f"{ts}.{delivery_id}.".encode("utf-8") + body_bytes,
+                hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(headers["x-openbot-signature"], expected_sig)
+
+
+if __name__ == "__main__":
+    unittest.main()
