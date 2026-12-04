@@ -260,15 +260,16 @@ class TestCoreBehavior(unittest.TestCase):
             url, kwargs = mock_post.call_args[0][0], mock_post.call_args[1]
             self.assertTrue(url.endswith("/setMyCommands"))
             cmds = [c["command"] for c in kwargs["json"]["commands"]]
-            self.assertEqual(cmds, ["status", "brief", "menu", "help"])
+            self.assertEqual(cmds, ["status", "brief", "config", "menu", "help"])
 
-        # 2. /menu & /start reply with 3-button inline_keyboard; /help mentions /menu
+        # 2. /menu & /start reply with 4-button inline_keyboard; /help mentions /menu and /config
         with patch("engine.telegram_listener.requests.post") as mock_post:
             listener._handle_command("12345", "/menu")
             payload = mock_post.call_args[1]["json"]
             buttons = [row[0] for row in payload["reply_markup"]["inline_keyboard"]]
-            self.assertEqual([b["callback_data"] for b in buttons], ["cmd:/status", "cmd:/brief", "cmd:/help"])
+            self.assertEqual([b["callback_data"] for b in buttons], ["cmd:/status", "cmd:/brief", "cmd:/config", "cmd:/help"])
             self.assertIn("/menu", listener.get_help_text())
+            self.assertIn("/config", listener.get_help_text())
 
         # 3. callback_query rejects unauthorized chat_id and dispatches authorized callback via _handle_command
         with patch("engine.telegram_listener.requests.post") as mock_post:
@@ -283,6 +284,72 @@ class TestCoreBehavior(unittest.TestCase):
             self.assertTrue(urls[0].endswith("/answerCallbackQuery"))
             self.assertTrue(urls[1].endswith("/sendMessage"))
             self.assertIn("local-lvm", mock_post.call_args_list[1][1]["json"]["text"])
+
+    def test_telegram_config_and_set_hot_reload_and_validation(self):
+        cfg_path = os.path.join(self.tmpdir.name, "config.yaml")
+        cfg = {
+            "pve": {"node_name": "pve-home"},
+            "schedule": {"alert_interval_seconds": 120},
+            "alert_cooldown_minutes": 60,
+            "thresholds": {
+                "temperature": {"cpu_warning": 75, "nvme_warning": 60},
+                "memory": {"usage_percent_warning": 90, "swap_percent_warning": 50},
+                "storage": {"pools": ["local-lvm"], "warning_percent": 75, "critical_percent": 85},
+                "vms": {"alert_on_stopped": True, "key_vm_ids": [101, 104, 105]},
+            },
+            "notifiers": {
+                "email": {"enabled": False, "briefing_enabled": True},
+                "telegram": {"enabled": True, "briefing_enabled": True, "bot_token": "tok123", "chat_id": "12345"},
+                "webhook": {"enabled": True, "briefing_enabled": False},
+            },
+        }
+        mock_app = MagicMock()
+        mock_app.alert_engine = AlertEngine(cfg, history_file=self.history_file)
+        listener = TelegramBotListener(cfg, mock_app, config_file=cfg_path)
+
+        with patch("engine.telegram_listener.requests.post") as mock_post:
+            # 1. /config shows current summary & /set examples
+            listener._handle_command("12345", "/config")
+            cfg_msg = mock_post.call_args[1]["json"]["text"]
+            self.assertIn("local-lvm", cfg_msg)
+            self.assertIn("75°C", cfg_msg)
+            self.assertIn("/set", cfg_msg)
+
+            # 2. Valid /set updates memory, hot-reloads app hooks, and persists to config.yaml
+            listener._handle_command("12345", "/set cpu 82")
+            listener._handle_command("12345", "/set lvm 70 88")
+            listener._handle_command("12345", "/set vms 101,105")
+            listener._handle_command("12345", "/set cooldown 30")
+            listener._handle_command("12345", "/set interval 90")
+            listener._handle_command("12345", "/set notify email on")
+            listener._handle_command("12345", "/set briefing telegram off")
+
+            self.assertEqual(cfg["thresholds"]["temperature"]["cpu_warning"], 82)
+            self.assertEqual(cfg["thresholds"]["storage"]["warning_percent"], 70)
+            self.assertEqual(cfg["thresholds"]["storage"]["critical_percent"], 88)
+            self.assertEqual(cfg["thresholds"]["vms"]["key_vm_ids"], [101, 105])
+            self.assertEqual(mock_app.alert_engine.cooldown_minutes, 30)
+            mock_app.update_alert_interval.assert_called_with(90)
+            self.assertEqual(mock_app.reload_notifiers.call_count, 2)
+            self.assertTrue(cfg["notifiers"]["email"]["enabled"])
+            self.assertFalse(cfg["notifiers"]["telegram"]["briefing_enabled"])
+
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                persisted_before_invalid = f.read()
+            self.assertIn("82", persisted_before_invalid)
+            self.assertIn("88", persisted_before_invalid)
+
+            # 3. Invalid /set inputs are safely rejected without mutating memory or disk
+            for bad_cmd in ("/set lvm 90 80", "/set cpu abc", "/set cpu 200", "/set vms 101,bad", "/set notify sms on", "/set cooldown 0"):
+                listener._handle_command("12345", bad_cmd)
+                reply = mock_post.call_args[1]["json"]["text"]
+                self.assertIn("⚠️", reply)
+
+            self.assertEqual(cfg["thresholds"]["storage"]["warning_percent"], 70)
+            self.assertEqual(cfg["thresholds"]["storage"]["critical_percent"], 88)
+            self.assertEqual(cfg["thresholds"]["temperature"]["cpu_warning"], 82)
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), persisted_before_invalid)
 
 
 if __name__ == "__main__":

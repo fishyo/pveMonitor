@@ -55,8 +55,21 @@ class PVEMonitorApp:
         self.briefing_gen = BriefingGenerator(node_name=config.get("pve", {}).get("node_name", "pve"))
         self.alert_engine = AlertEngine(config)
         self.notifier_mgr = NotificationManager(config)
+        self.scheduler = None
         self.tg_listener = TelegramBotListener(config, self)
         self.tg_listener.start()
+
+    def update_alert_interval(self, seconds: int):
+        if not self.scheduler:
+            return
+        if self.scheduler.get_job("alert_check"):
+            self.scheduler.reschedule_job("alert_check", trigger="interval", seconds=seconds)
+        else:
+            self.scheduler.add_job(self.run_alert_check_job, trigger="interval", seconds=seconds, id="alert_check")
+        logger.info(f"告警轮询间隔已热更新为 {seconds} 秒")
+
+    def reload_notifiers(self):
+        self.notifier_mgr._init_notifiers()
 
     def _collect_snapshot(self) -> tuple:
         return self.pve_collector.collect_all(), self.hw_collector.collect_all(pve_collector=self.pve_collector), self.health_collector.collect_all()
@@ -106,6 +119,7 @@ def main():
         return app.notifier_mgr.broadcast_alert(alert["title"], alert["content"], app.briefing_gen.generate_alert_html(alert, node_name=app.briefing_gen.node_name), event_type=alert["key"])
 
     scheduler = BackgroundScheduler()
+    app.scheduler = scheduler
     sched_cfg = config.get("schedule", {})
     cron = sched_cfg.get("briefing_cron", "0 8 * * *")
     try:
