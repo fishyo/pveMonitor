@@ -1,0 +1,6 @@
+[lint]
+select = ["E", "F", "B", "BLE001"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E402"]

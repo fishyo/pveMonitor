@@ -16,16 +16,18 @@ def check_health():
             if not isinstance(yaml.safe_load(f), dict):
                 print("HEALTHCHECK FAIL: config.yaml is invalid")
                 sys.exit(1)
-    except Exception as e:
+    except (OSError, yaml.YAMLError) as e:
         print(f"HEALTHCHECK FAIL: config.yaml parse error: {e}")
         sys.exit(1)
 
     if not os.path.exists(HEARTBEAT_FILE):
         try:
-            if os.path.exists("/proc/uptime") and float(open("/proc/uptime").read().split()[0]) > 60:
-                print("HEALTHCHECK FAIL: Heartbeat file missing after grace period")
-                sys.exit(1)
-        except Exception:
+            if os.path.exists("/proc/uptime"):
+                with open("/proc/uptime", encoding="utf-8") as uf:
+                    if float(uf.read().split()[0]) > 60:
+                        print("HEALTHCHECK FAIL: Heartbeat file missing after grace period")
+                        sys.exit(1)
+        except (OSError, ValueError, IndexError):
             pass
     else:
         elapsed = time.time() - os.path.getmtime(HEARTBEAT_FILE)

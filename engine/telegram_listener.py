@@ -1,11 +1,13 @@
-import copy
 import html
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 import requests
+
+from engine.config_utils import redact_env_secrets
 
 try:
     import yaml
@@ -81,7 +83,7 @@ class TelegramBotListener:
     def _register_commands(self):
         try:
             requests.post(f"https://api.telegram.org/bot{self.bot_token}/setMyCommands", json={"commands": self._BOT_COMMANDS}, timeout=10)
-        except Exception as e:
+        except requests.RequestException as e:
             logger.warning(f"Telegram Bot 注册快捷命令失败: {e}")
 
     def _flush_old_updates(self):
@@ -91,7 +93,7 @@ class TelegramBotListener:
                 updates = resp.json().get("result", [])
                 if updates:
                     self.offset = updates[-1]["update_id"] + 1
-        except Exception as e:
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
             logger.warning(f"Telegram Bot 清理历史消息队列失败: {e}")
 
     def _send_reply(self, chat_id: str, text: str, parse_mode: str = "HTML", reply_markup: dict = None):
@@ -100,7 +102,7 @@ class TelegramBotListener:
             payload["reply_markup"] = reply_markup
         try:
             requests.post(f"https://api.telegram.org/bot{self.bot_token}/sendMessage", json=payload, timeout=10)
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error(f"Telegram 回复消息失败: {e}")
 
     def _answer_callback(self, callback_query_id: str, text: str = ""):
@@ -108,36 +110,38 @@ class TelegramBotListener:
             return
         try:
             requests.post(f"https://api.telegram.org/bot{self.bot_token}/answerCallbackQuery", json={"callback_query_id": callback_query_id, "text": text}, timeout=10)
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error(f"Telegram 应答 callback query 失败: {e}")
 
     def _save_config(self):
         if not self.config_file:
             return
-        dump_cfg = copy.deepcopy(self.config)
-        for env_key, path, placeholder in (
-            ("PVE_PASSWORD", ("pve", "password"), "YOUR_PVE_PASSWORD"),
-            ("TG_BOT_TOKEN", ("notifiers", "telegram", "bot_token"), "YOUR_TELEGRAM_BOT_TOKEN"),
-            ("TG_CHAT_ID", ("notifiers", "telegram", "chat_id"), "YOUR_TELEGRAM_CHAT_ID"),
-        ):
-            if os.getenv(env_key):
-                cur = dump_cfg
-                for p in path[:-1]:
-                    cur = cur.get(p, {})
-                if isinstance(cur, dict) and path[-1] in cur:
-                    cur[path[-1]] = placeholder
-        if os.getenv("SMTP_PASSWORD") or os.getenv("GMAIL_PASSWORD"):
-            em = dump_cfg.get("notifiers", {}).get("email")
-            if isinstance(em, dict) and "password" in em:
-                em["password"] = "YOUR_EMAIL_AUTH_CODE"
+        dump_cfg = redact_env_secrets(self.config)
         parent = os.path.dirname(self.config_file)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(self.config_file, "w", encoding="utf-8") as f:
-            if yaml:
-                yaml.safe_dump(dump_cfg, f, allow_unicode=True, sort_keys=False)
-            else:
-                json.dump(dump_cfg, f, ensure_ascii=False, indent=2)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent or ".",
+                prefix=".config.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                if yaml:
+                    yaml.safe_dump(dump_cfg, f, allow_unicode=True, sort_keys=False)
+                else:
+                    json.dump(dump_cfg, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.config_file)
+        except OSError:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     @staticmethod
     def format_status_text(brief_dict: dict) -> str:
@@ -267,7 +271,7 @@ class TelegramBotListener:
             else:
                 return f"⚠️ 未知配置项 <code>{html.escape(key)}</code>，发送 <code>/config</code> 查看支持项。"
         except ValueError:
-            return f"⚠️ 参数格式无效，请检查数值后重试。"
+            return "⚠️ 参数格式无效，请检查数值后重试。"
 
         if getattr(self.app, "alert_engine", None):
             self.app.alert_engine.thresholds = self.config.setdefault("thresholds", {})
@@ -299,13 +303,13 @@ class TelegramBotListener:
             try:
                 brief_data = self.app.generate_briefing()
                 self._send_reply(chat_id, self.format_status_text(brief_data["brief_dict"]))
-            except Exception as e:
+            except (requests.RequestException, OSError, KeyError, ValueError, TypeError, RuntimeError) as e:
                 self._send_reply(chat_id, f"❌ 状态采集失败: {html.escape(str(e))}")
         elif cmd in ("/brief", "/briefing"):
             try:
                 brief_data = self.app.generate_briefing()
                 self._send_reply(chat_id, brief_data["tg_html"])
-            except Exception as e:
+            except (requests.RequestException, OSError, KeyError, ValueError, TypeError, RuntimeError) as e:
                 self._send_reply(chat_id, f"❌ 简报生成失败: {html.escape(str(e))}")
 
     def _handle_callback_query(self, cb: dict):
@@ -339,6 +343,7 @@ class TelegramBotListener:
                         text = msg.get("text", "")
                         if text and chat_id:
                             threading.Thread(target=self._handle_command, args=(chat_id, text), daemon=True).start()
-            except Exception:
+            except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+                logger.warning(f"Telegram Bot 轮询异常: {e}")
                 time.sleep(5)
             time.sleep(1)

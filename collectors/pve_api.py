@@ -44,7 +44,7 @@ class PVECollector:
             self.cookies["PVEAuthCookie"] = data.get("ticket")
             self.headers["CSRFPreventionToken"] = data.get("CSRFPreventionToken")
             logger.info("PVE 密码登录认证成功")
-        except Exception as e:
+        except (requests.RequestException, ValueError, TypeError) as e:
             logger.error(f"PVE 密码登录认证失败: {e}")
 
     def _get(self, endpoint: str, params: dict = None):
@@ -61,7 +61,7 @@ class PVECollector:
                     continue
                 resp.raise_for_status()
                 return resp.json().get("data", {})
-        except Exception as e:
+        except (requests.RequestException, ValueError, TypeError) as e:
             logger.error(f"请求 PVE API 失败 [{endpoint}]: {e}")
         return {}
 

@@ -24,7 +24,7 @@ class AlertEngine:
         try:
             with open(self.history_file, "r", encoding="utf-8") as f:
                 self._alert_history = {k: datetime.datetime.fromisoformat(v) for k, v in json.load(f).items()}
-        except Exception as e:
+        except (OSError, ValueError, TypeError) as e:
             logger.warning(f"读取告警历史记录失败: {e}")
 
     def _save_history(self):
@@ -35,7 +35,7 @@ class AlertEngine:
                 os.makedirs(os.path.dirname(self.history_file), exist_ok=True)
             with open(self.history_file, "w", encoding="utf-8") as f:
                 json.dump({k: v.isoformat() for k, v in self._alert_history.items()}, f, ensure_ascii=False, indent=2)
-        except Exception as e:
+        except (OSError, TypeError) as e:
             logger.warning(f"保存告警历史记录失败: {e}")
 
     def _emit(self, alerts: list, key: str, title: str, content: str):

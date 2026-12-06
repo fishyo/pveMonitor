@@ -1,11 +1,20 @@
+import ast
 import hashlib
 import hmac
+import inspect
 import json
 import os
+import re
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import MagicMock, patch
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -13,6 +22,7 @@ if ROOT_DIR not in sys.path:
 
 from engine.alerter import AlertEngine
 from engine.briefing import BriefingGenerator
+from engine.config_utils import ENV_SECRET_SPECS, apply_env_overrides
 from engine.telegram_listener import TelegramBotListener
 from notifiers.manager import NotificationManager
 from notifiers.webhook_notifier import WebhookNotifier
@@ -350,6 +360,227 @@ class TestCoreBehavior(unittest.TestCase):
             self.assertEqual(cfg["thresholds"]["temperature"]["cpu_warning"], 82)
             with open(cfg_path, "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), persisted_before_invalid)
+
+    @staticmethod
+    def _load_yaml_text(raw: str) -> dict:
+        if yaml is not None:
+            return yaml.safe_load(raw) or {}
+
+        def _strip_comment(line: str) -> str:
+            in_quote = None
+            for idx, ch in enumerate(line):
+                if ch in ("'", '"'):
+                    in_quote = None if in_quote == ch else (ch if in_quote is None else in_quote)
+                elif ch == "#" and in_quote is None:
+                    return line[:idx].rstrip()
+            return line.rstrip()
+
+        def _parse_scalar(val: str):
+            val = val.strip()
+            if val == "{}":
+                return {}
+            if val == "[]":
+                return []
+            if val in ("true", "True"):
+                return True
+            if val in ("false", "False"):
+                return False
+            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                return val[1:-1]
+            if val.startswith("[") and val.endswith("]"):
+                inner = val[1:-1].strip()
+                return [] if not inner else [_parse_scalar(p) for p in inner.split(",")]
+            try:
+                return int(val)
+            except ValueError:
+                try:
+                    return float(val)
+                except ValueError:
+                    return val
+
+        root: dict = {}
+        stack: list[tuple[int, object]] = [(-1, root)]
+        lines = [_strip_comment(ln) for ln in raw.splitlines()]
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            content = line.strip()
+            while len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1]
+            if content.startswith("- "):
+                if not isinstance(parent, list):
+                    raise ValueError(f"Unexpected list item at line {i + 1}: {line}")
+                parent.append(_parse_scalar(content[2:]))
+                continue
+            key, sep, rest = content.partition(":")
+            if not sep or not isinstance(parent, dict):
+                raise ValueError(f"Invalid YAML line {i + 1}: {line}")
+            key = key.strip()
+            rest = rest.strip()
+            if rest:
+                parent[key] = _parse_scalar(rest)
+            else:
+                next_nonempty = next((ln for ln in lines[i + 1 :] if ln.strip()), "")
+                next_indent = len(next_nonempty) - len(next_nonempty.lstrip(" "))
+                container: object = [] if (next_indent > indent and next_nonempty.lstrip().startswith("- ")) else {}
+                parent[key] = container
+                stack.append((indent, container))
+        return root
+
+    @staticmethod
+    def _extract_handled_telegram_commands() -> set[str]:
+        src = textwrap.dedent(inspect.getsource(TelegramBotListener._handle_command))
+        tree = ast.parse(src)
+        cmds: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "cmd":
+                for comp in node.comparators:
+                    if isinstance(comp, ast.Constant) and isinstance(comp.value, str) and comp.value.startswith("/"):
+                        cmds.add(comp.value)
+                    elif isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                        for elt in comp.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.startswith("/"):
+                                cmds.add(elt.value)
+        return cmds
+
+    def test_readme_telegram_commands_match_listener_and_bot_commands(self):
+        readme_path = os.path.join(ROOT_DIR, "README.md")
+        with open(readme_path, "r", encoding="utf-8") as f:
+            readme = f.read()
+
+        section_match = re.search(r"^## Telegram Bot 指令.*?\n(.*?)(?=\n## |\Z)", readme, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(section_match, "README.md 缺少 Telegram Bot 指令章节")
+
+        readme_all: set[str] = set()
+        readme_primary: set[str] = set()
+        for line in section_match.group(1).splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("|") or stripped.startswith("| 指令") or stripped.startswith("| :---"):
+                continue
+            cols = [c.strip() for c in stripped.strip("|").split("|")]
+            if not cols:
+                continue
+            found = re.findall(r"`(/[a-z_]+)(?:\s|`)?", cols[0])
+            if found:
+                readme_primary.add(found[0])
+                readme_all.update(found)
+
+        handled = self._extract_handled_telegram_commands()
+        bot_commands = {"/" + item["command"] for item in TelegramBotListener._BOT_COMMANDS}
+
+        self.assertEqual(readme_all, handled, "README.md 指令表与 TelegramBotListener._handle_command 不一致")
+        self.assertTrue(bot_commands.issubset(handled), "_BOT_COMMANDS 包含未处理指令")
+        self.assertEqual(
+            readme_primary - {"/set"},
+            bot_commands,
+            "README.md 主指令与 TelegramBotListener._BOT_COMMANDS 不一致",
+        )
+
+    def test_config_example_and_readme_yaml_schema(self):
+        cfg_path = os.path.join(ROOT_DIR, "config.example.yaml")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = self._load_yaml_text(f.read())
+
+        for section in ("pve", "schedule", "thresholds", "traffic", "alert_cooldown_minutes", "notifiers"):
+            self.assertIn(section, cfg, f"config.example.yaml 缺少顶层配置段: {section}")
+
+        storage = cfg["thresholds"].get("storage")
+        self.assertIsInstance(storage, dict, "config.example.yaml 缺少 thresholds.storage")
+        self.assertIsInstance(storage.get("pools"), list)
+        self.assertIn("local-lvm", storage["pools"])
+        self.assertTrue(1 <= storage["warning_percent"] < storage["critical_percent"] <= 99)
+
+        email_cfg = cfg["notifiers"].get("email", {})
+        self.assertEqual(email_cfg.get("theme"), "nordic")
+
+        webhook_cfg = cfg["notifiers"].get("webhook")
+        self.assertIsInstance(webhook_cfg, dict, "config.example.yaml 缺少 notifiers.webhook")
+        self.assertEqual(webhook_cfg.get("type"), "openbot")
+        self.assertIn("secret", webhook_cfg)
+        self.assertIsInstance(webhook_cfg.get("headers"), dict)
+        self.assertIsInstance(webhook_cfg.get("briefing_enabled"), bool)
+        self.assertIsInstance(webhook_cfg.get("alert_enabled"), bool)
+
+        # Verify README.md config snippet stays aligned with config.example.yaml
+        readme_path = os.path.join(ROOT_DIR, "README.md")
+        with open(readme_path, "r", encoding="utf-8") as f:
+            readme = f.read()
+        cfg_section = re.search(r"## 配置参考.*?```yaml\n(.*?)```", readme, re.DOTALL)
+        self.assertIsNotNone(cfg_section, "README.md 缺少配置参考 YAML 代码块")
+        readme_cfg = self._load_yaml_text(cfg_section.group(1))
+        self.assertIn("storage", readme_cfg.get("thresholds", {}))
+        self.assertEqual(readme_cfg["notifiers"]["email"].get("theme"), "nordic")
+        self.assertEqual(readme_cfg["notifiers"]["webhook"].get("type"), "openbot")
+        self.assertIn("secret", readme_cfg["notifiers"]["webhook"])
+        self.assertIn("headers", readme_cfg["notifiers"]["webhook"])
+
+    def test_env_secret_redaction_and_atomic_save_config(self):
+        cfg_path = os.path.join(self.tmpdir.name, "config.yaml")
+        cfg = {
+            "pve": {"host": "127.0.0.1", "password": "old"},
+            "notifiers": {
+                "email": {"enabled": True, "password": "old"},
+                "telegram": {"enabled": True, "bot_token": "old", "chat_id": "old"},
+            },
+        }
+        env_vars = {
+            "PVE_HOST": "10.0.0.8",
+            "PVE_PASSWORD": "real-pve-secret-password",
+            "TG_BOT_TOKEN": "123456:REAL_BOT_TOKEN",
+            "TG_CHAT_ID": "987654321",
+            "SMTP_PASSWORD": "real-smtp-auth-code",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            apply_env_overrides(cfg)
+            self.assertEqual(cfg["pve"]["host"], "10.0.0.8")
+            self.assertEqual(cfg["pve"]["password"], "real-pve-secret-password")
+            self.assertEqual(cfg["notifiers"]["telegram"]["bot_token"], "123456:REAL_BOT_TOKEN")
+            self.assertEqual(cfg["notifiers"]["telegram"]["chat_id"], "987654321")
+            self.assertEqual(cfg["notifiers"]["email"]["password"], "real-smtp-auth-code")
+
+            listener = TelegramBotListener(cfg, MagicMock(), config_file=cfg_path)
+            replace_calls = []
+            real_replace = os.replace
+
+            def spy_replace(src, dst):
+                replace_calls.append((src, dst))
+                self.assertEqual(os.path.dirname(src), os.path.dirname(dst))
+                return real_replace(src, dst)
+
+            with patch("engine.telegram_listener.os.replace", side_effect=spy_replace):
+                listener._save_config()
+
+            self.assertEqual(len(replace_calls), 1)
+            self.assertEqual(replace_calls[0][1], cfg_path)
+            # No leftover temp files in directory
+            leftovers = [f for f in os.listdir(self.tmpdir.name) if f.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                raw_saved = f.read()
+            # Real secrets must never leak to disk; placeholders must be restored
+            for secret_val in ("real-pve-secret-password", "123456:REAL_BOT_TOKEN", "987654321", "real-smtp-auth-code"):
+                self.assertNotIn(secret_val, raw_saved)
+            for _, _, placeholder in ENV_SECRET_SPECS:
+                if placeholder is not None:
+                    self.assertIn(placeholder, raw_saved)
+            # Non-secret PVE_HOST is preserved and in-memory config stays intact
+            self.assertIn("10.0.0.8", raw_saved)
+            self.assertEqual(cfg["pve"]["password"], "real-pve-secret-password")
+
+        # GMAIL_PASSWORD fallback also redacts email password
+        gmail_cfg = {"notifiers": {"email": {"password": "old"}}}
+        with patch.dict(os.environ, {"SMTP_PASSWORD": "", "GMAIL_PASSWORD": "real-gmail-pw"}, clear=False):
+            apply_env_overrides(gmail_cfg)
+            self.assertEqual(gmail_cfg["notifiers"]["email"]["password"], "real-gmail-pw")
+            listener2 = TelegramBotListener(gmail_cfg, MagicMock(), config_file=cfg_path)
+            listener2._save_config()
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                saved_gmail = f.read()
+            self.assertNotIn("real-gmail-pw", saved_gmail)
+            self.assertIn("YOUR_EMAIL_AUTH_CODE", saved_gmail)
 
 
 if __name__ == "__main__":

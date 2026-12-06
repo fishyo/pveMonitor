@@ -29,7 +29,7 @@ class TelegramNotifier(BaseNotifier):
             )
             resp.raise_for_status()
             return True
-        except Exception as e:
+        except requests.RequestException as e:
             logger.warning(f"Telegram HTML 发送失败 ({e})，回退纯文本重试...")
             try:
                 resp = requests.post(
@@ -39,7 +39,7 @@ class TelegramNotifier(BaseNotifier):
                 )
                 resp.raise_for_status()
                 return True
-            except Exception as fe:
+            except requests.RequestException as fe:
                 logger.error(f"Telegram 纯文本发送失败: {fe}")
                 return False
 

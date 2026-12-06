@@ -77,7 +77,7 @@ class WebhookNotifier(BaseNotifier):
             resp.raise_for_status()
             logger.info(f"Webhook [{self.webhook_type}] 发送成功")
             return True
-        except Exception as e:
+        except (requests.RequestException, ValueError, TypeError) as e:
             logger.error(f"Webhook [{self.webhook_type}] 发送失败: {e}")
             return False
 

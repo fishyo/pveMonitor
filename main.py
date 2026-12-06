@@ -12,6 +12,7 @@ from collectors.pve_api import PVECollector
 from collectors.system_health import SystemHealthCollector
 from engine.alerter import AlertEngine
 from engine.briefing import BriefingGenerator
+from engine.config_utils import apply_env_overrides
 from engine.telegram_listener import TelegramBotListener
 from notifiers.manager import NotificationManager
 
@@ -31,17 +32,7 @@ def load_config() -> dict:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
 
-    for env_key, path in (("PVE_HOST", ("pve", "host")), ("PVE_PASSWORD", ("pve", "password")),
-                          ("TG_BOT_TOKEN", ("notifiers", "telegram", "bot_token")), ("TG_CHAT_ID", ("notifiers", "telegram", "chat_id"))):
-        if os.getenv(env_key):
-            target = cfg
-            for part in path[:-1]:
-                target = target.setdefault(part, {})
-            target[path[-1]] = os.getenv(env_key)
-    smtp_pw = os.getenv("SMTP_PASSWORD") or os.getenv("GMAIL_PASSWORD")
-    if smtp_pw:
-        cfg.setdefault("notifiers", {}).setdefault("email", {})["password"] = smtp_pw
-    return cfg
+    return apply_env_overrides(cfg)
 
 
 class PVEMonitorApp:
@@ -90,7 +81,7 @@ class PVEMonitorApp:
         try:
             b = self.generate_briefing()
             self.notifier_mgr.broadcast_briefing(b["title"], b["markdown"], b["html"], tg_html=b["tg_html"])
-        except Exception as e:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
             logger.error(f"生成状态简报过程出错: {e}", exc_info=True)
 
     def run_alert_check_job(self):
@@ -100,7 +91,7 @@ class PVEMonitorApp:
             for alert in self.alert_engine.check_alerts(api_data, hw_data, health_data):
                 logger.warning(f"触发警报通知: {alert['title']}")
                 self.notifier_mgr.broadcast_alert(alert["title"], alert["content"], self.briefing_gen.generate_alert_html(alert, node_name=node_name), event_type=alert.get("key"))
-        except Exception as e:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
             logger.error(f"预警检测过程出错: {e}")
 
 
@@ -124,7 +115,7 @@ def main():
     cron = sched_cfg.get("briefing_cron", "0 8 * * *")
     try:
         scheduler.add_job(app.run_briefing_job, trigger=CronTrigger.from_crontab(cron), id="daily_briefing")
-    except Exception as e:
+    except ValueError as e:
         logger.error(f"解析 briefing_cron [{cron}] 失败: {e}")
 
     interval = sched_cfg.get("alert_interval_seconds", 120)

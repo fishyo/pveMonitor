@@ -19,7 +19,7 @@ class SystemHealthCollector:
                     for line in res.stdout.splitlines()
                     if "Out of memory" in line or "Killed process" in line
                 ]
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
         return oom_events
 

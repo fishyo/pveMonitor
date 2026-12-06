@@ -46,7 +46,7 @@ class HardwareCollector:
                     temps["cpu_temp"] = round(sum(core_temps) / len(core_temps), 1)
                 temps["cpu_cores"] = core_temps
                 return temps
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
             pass
 
         try:
@@ -60,7 +60,7 @@ class HardwareCollector:
                     if "x86_pkg_temp" in z_type or "acpitz" in z_type or "cpu" in z_type.lower():
                         if temps["cpu_temp"] is None or raw_temp > temps["cpu_temp"]:
                             temps["cpu_temp"] = round(raw_temp, 1)
-        except Exception as e:
+        except (OSError, ValueError) as e:
             logger.warning(f"从 sysfs 读取温度失败: {e}")
 
         return temps
@@ -82,7 +82,7 @@ class HardwareCollector:
                         "wearout_remaining": wearout,
                         "temperature": data.get("temperature", {}).get("current"),
                     })
-        except Exception as e:
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as e:
             logger.debug(f"Smartctl 无法获取磁盘状态: {e}")
         return disks_info
 
@@ -103,7 +103,7 @@ class HardwareCollector:
                         ups_info["battery_charge"] = float(v)
                     elif k == "ups.load":
                         ups_info["load_percent"] = float(v)
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return ups_info
 
@@ -123,7 +123,7 @@ class HardwareCollector:
                             "wearout_remaining": d.get("wearout"),
                             "health": health,
                         })
-        except Exception as e:
+        except (OSError, ValueError, TypeError, AttributeError) as e:
             logger.warning(f"通过 PVE API 获取磁盘 SMART 失败: {e}")
         return disks_info
 

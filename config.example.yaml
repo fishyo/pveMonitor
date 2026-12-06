@@ -62,7 +62,7 @@ notifiers:
     receivers:
       - "your_email@qq.com"
 
-  # Telegram Bot 交互与通知 (支持 /status, /brief, /help)
+  # Telegram Bot 交互与通知 (支持 /status, /brief, /config, /set, /menu, /help)
   telegram:
     enabled: false
     briefing_enabled: true

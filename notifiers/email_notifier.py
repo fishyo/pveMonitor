@@ -55,17 +55,17 @@ class EmailNotifier(BaseNotifier):
             server.sendmail(self.sender, self.receivers, msg.as_string())
             logger.info(f"邮件已成功发送至 {self.receivers}")
             return True
-        except Exception as e:
+        except (smtplib.SMTPException, OSError) as e:
             logger.error(f"发送邮件失败: {e}")
             return False
         finally:
             if server:
                 try:
                     server.quit()
-                except Exception:
+                except (smtplib.SMTPException, OSError):
                     try:
                         server.close()
-                    except Exception:
+                    except (smtplib.SMTPException, OSError):
                         pass
 
     def send_briefing(self, title: str, markdown_content: str, html_content: str = None) -> bool:
